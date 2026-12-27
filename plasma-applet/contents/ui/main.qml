@@ -31,6 +31,10 @@ PlasmoidItem {
     property string activeInput: "dp"
     property string activeTone: "quente"
     property string activePreset: ""
+    property bool autoSwitchEnabled: false
+    property bool usbPresent: false
+    property string usbName: ""
+    property string usbId: ""
     property bool busy: false
     property bool syncingSliders: false
 
@@ -64,10 +68,38 @@ PlasmoidItem {
                     if (st.tone) {
                         root.activeTone = st.tone;
                     }
+                    if (st.auto_switch_enabled !== undefined) {
+                        root.autoSwitchEnabled = Boolean(st.auto_switch_enabled);
+                    }
+                    if (st.auto_switch_usb_present !== undefined) {
+                        root.usbPresent = Boolean(st.auto_switch_usb_present);
+                    }
+                    if (st.auto_switch_usb_name !== undefined) {
+                        root.usbName = String(st.auto_switch_usb_name);
+                    }
+                    if (st.auto_switch_usb_id !== undefined) {
+                        root.usbId = String(st.auto_switch_usb_id);
+                    }
                     root.syncingSliders = false;
                 } catch (e) {
                     root.syncingSliders = false;
                 }
+            } else if (sourceName.indexOf("auto-switch ") >= 0 && exitCode === 0 && stdout.length > 0) {
+                try {
+                    var asw = JSON.parse(stdout);
+                    if (asw.auto_switch_enabled !== undefined) {
+                        root.autoSwitchEnabled = Boolean(asw.auto_switch_enabled);
+                    }
+                    if (asw.auto_switch_usb_present !== undefined) {
+                        root.usbPresent = Boolean(asw.auto_switch_usb_present);
+                    }
+                    if (asw.auto_switch_usb_name !== undefined) {
+                        root.usbName = String(asw.auto_switch_usb_name);
+                    }
+                    if (asw.auto_switch_usb_id !== undefined) {
+                        root.usbId = String(asw.auto_switch_usb_id);
+                    }
+                } catch (e) {}
             } else if (sourceName.indexOf("preset ") >= 0 && exitCode === 0) {
                 refreshTimer.restart();
             }
@@ -84,7 +116,7 @@ PlasmoidItem {
     }
 
     onExpandedChanged: {
-        if (expanded) {
+        if (root.expanded) {
             refreshStatus();
         }
     }
@@ -311,6 +343,94 @@ PlasmoidItem {
                         onClicked: {
                             root.activeInput = "hdmi";
                             root.runCtl("input hdmi");
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: root.usbId.length > 0
+                    Layout.fillWidth: true
+                    Layout.topMargin: 2
+                    implicitHeight: 1
+                    color: root.colCardBorder
+                }
+
+                // Auto-Switch USB Toggle (pauses easily for PBP / Split Screen)
+                Rectangle {
+                    visible: root.usbId.length > 0
+                    Layout.fillWidth: true
+                    implicitHeight: 38
+                    radius: 7
+                    color: autoSwitchMouse.containsMouse ? root.colBtnHover : "transparent"
+
+                    MouseArea {
+                        id: autoSwitchMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var next = !root.autoSwitchEnabled;
+                            root.autoSwitchEnabled = next;
+                            root.runCtl("auto-switch " + (next ? "on" : "off") + " --json");
+                        }
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 4
+                        anchors.rightMargin: 4
+                        spacing: 8
+
+                        Rectangle {
+                            implicitWidth: 7
+                            implicitHeight: 7
+                            radius: 4
+                            color: root.usbPresent ? "#D1D1D6" : "#525257"
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            QQC2.Label {
+                                text: "Auto-Switch USB"
+                                color: root.colText
+                                font.family: root.uiFont
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                            QQC2.Label {
+                                text: root.autoSwitchEnabled
+                                    ? (root.usbName + (root.usbPresent ? " • No PC" : " • No Mac"))
+                                    : "Pausado (livre para tela dividida / PBP)"
+                                color: root.colMuted
+                                font.family: root.uiFont
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        // Neutral macOS Graphite toggle switch
+                        Rectangle {
+                            implicitWidth: 34
+                            implicitHeight: 18
+                            radius: 9
+                            color: root.autoSwitchEnabled ? root.colAccent : Qt.rgba(1, 1, 1, 0.14)
+                            border.width: 1
+                            border.color: root.autoSwitchEnabled ? root.colAccent : root.colCardBorder
+
+                            Behavior on color { ColorAnimation { duration: 140 } }
+
+                            Rectangle {
+                                width: 14
+                                height: 14
+                                radius: 7
+                                anchors.verticalCenter: parent.verticalCenter
+                                x: root.autoSwitchEnabled ? (parent.width - width - 2) : 2
+                                color: root.autoSwitchEnabled ? "#1C1C1E" : "#C7C7CC"
+
+                                Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            }
                         }
                     }
                 }

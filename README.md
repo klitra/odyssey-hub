@@ -30,8 +30,22 @@ chmod +x install-linux.sh bin/monitor-ctl
 ```
 
 - Instala o CLI universal `monitor-ctl` em `~/.local/bin/monitor-ctl`.
-- Instala o widget nativo **Odyssey Monitor Hub** (`com.klitra.odysseyhub`) no estilo **macOS Grafite** para a barra superior do Plasma 6 (troca PC/Mac, sliders de Brilho/Contraste/Nitidez, Tom de Cor RGB, 4 Perfis Rápidos e Desligar Painel).
+- Instala o widget nativo **Odyssey Monitor Hub** (`com.klitra.odysseyhub`) no estilo **macOS Grafite** para a barra superior do Plasma 6 (troca PC/Mac, toggle **Auto-Switch USB**, sliders de Brilho/Contraste/Nitidez, Tom de Cor RGB, 4 Perfis Rápidos e Desligar Painel).
+- Instala o serviço de usuário `odyssey-usb-watch.service` (sem `sudo`, 0% CPU em repouso) para trocar a entrada do monitor automaticamente ao apertar um **Switch USB** físico.
 - Dica de atalho global com uma mão (mesmas teclas físicas no Linux e Mac): **`Super + Alt + D`** → `monitor-ctl input hdmi`.
+
+### Auto-Switch via Switch USB (opcional, 100% offline / imune a VPN)
+
+Se você usa um Switch USB físico (ex.: com mesa de áudio ou webcam) entre o PC e o Mac, o Linux consegue detectar quando esse dispositivo USB entra ou sai do PC e trocar o monitor automaticamente nos dois sentidos (inclusive puxando de volta pela porta DisplayPort inativa no Odyssey G5):
+
+```bash
+monitor-ctl auto-switch list-usb                      # Lista os dispositivos USB conectados (VID:PID)
+monitor-ctl auto-switch set <VID:PID> "Nome"          # Vincula o dispositivo do seu Switch USB e ativa
+monitor-ctl auto-switch off                           # Pausa (ex.: para tela dividida / PBP)
+monitor-ctl auto-switch on                            # Reativa
+```
+
+Você também pode ligar/pausar com **1 clique** pelo toggle **Auto-Switch USB** dentro do widget da barra superior (ideal quando for usar tela dividida / PBP).
 
 ---
 
@@ -62,6 +76,7 @@ monitor-ctl sharpness 60               # Define nitidez (0-100%, passos de 4%)
 monitor-ctl tone quente|neutro|frio    # Altera ganho RGB (Quente/Neutro/Frio)
 monitor-ctl rgb 50 43 34               # Ganho RGB manual
 monitor-ctl preset dia|noite|jogo|filme
+monitor-ctl auto-switch [status|on|off|toggle|list-usb|set <VID:PID> [Nome]]
 monitor-ctl off                        # Desliga só o painel
 monitor-ctl vcp <HEX> [VALOR]          # Lê/grava qualquer código VCP
 monitor-ctl diff                       # Assistente interativo para mapear códigos secretos do OSD!

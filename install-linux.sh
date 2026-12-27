@@ -27,5 +27,15 @@ if command -v kpackagetool6 >/dev/null 2>&1; then
   fi
 fi
 
+# Instala serviço de usuário opcional para Auto-Switch via Switch USB (0% CPU idle)
+if [ -f "$REPO_DIR/systemd/odyssey-usb-watch.service" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "==> Instalando serviço systemd --user (odyssey-usb-watch.service)..."
+  mkdir -p "$HOME/.config/systemd/user"
+  cp "$REPO_DIR/systemd/odyssey-usb-watch.service" "$HOME/.config/systemd/user/odyssey-usb-watch.service"
+  systemctl --user daemon-reload
+  systemctl --user enable odyssey-usb-watch.service
+  systemctl --user restart odyssey-usb-watch.service
+fi
+
 "$HOME/.local/bin/monitor-ctl" status || true
 echo "==> Instalação Linux concluída!"

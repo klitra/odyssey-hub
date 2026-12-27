@@ -7,9 +7,12 @@ Supports Linux (ddcutil) and macOS Apple Silicon (m1ddc) with shared presets.
 import json
 import platform
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "odyssey-hub"
@@ -32,6 +35,14 @@ DEFAULT_CONFIG = {
         "quente": {"color_preset": "0x03", "rgb": [50, 43, 34]},
         "neutro": {"color_preset": "0x05", "rgb": [50, 50, 50]},
         "frio":   {"color_preset": "0x08", "rgb": [44, 48, 55]},
+    },
+    "auto_switch": {
+        "enabled": False,
+        "usb_id": "",
+        "usb_name": "",
+        "on_connect": "dp",
+        "on_disconnect": "hdmi",
+        "debounce_sec": 0.6,
     },
     "presets": {
         "dia": {
@@ -87,6 +98,65 @@ def ensure_config():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if not CONFIG_FILE.exists():
         CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_FILE)
+
+
+def list_usb_devices():
+    devices = []
+    usb_root = Path("/sys/bus/usb/devices")
+    if not usb_root.exists():
+        return devices
+    seen = set()
+    for dev in sorted(usb_root.iterdir()):
+        vid_f = dev / "idVendor"
+        pid_f = dev / "idProduct"
+        if not (vid_f.is_file() and pid_f.is_file()):
+            continue
+        try:
+            vid = vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            pid = pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            prod_f = dev / "product"
+            mfg_f = dev / "manufacturer"
+            prod = prod_f.read_text(encoding="utf-8", errors="ignore").strip() if prod_f.is_file() else ""
+            mfg = mfg_f.read_text(encoding="utf-8", errors="ignore").strip() if mfg_f.is_file() else ""
+            uid = f"{vid}:{pid}"
+            if uid in seen:
+                continue
+            seen.add(uid)
+            label = prod or mfg or uid
+            devices.append({"id": uid, "name": label, "manufacturer": mfg, "product": prod})
+        except Exception:
+            continue
+    return devices
+
+
+def is_usb_present(usb_id):
+    if not usb_id or ":" not in usb_id:
+        return False
+    want_v, want_p = [x.strip().lower() for x in usb_id.split(":", 1)]
+    usb_root = Path("/sys/bus/usb/devices")
+    if not usb_root.exists():
+        return False
+    for dev in usb_root.iterdir():
+        vid_f = dev / "idVendor"
+        pid_f = dev / "idProduct"
+        if not (vid_f.is_file() and pid_f.is_file()):
+            continue
+        try:
+            if (
+                vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower() == want_v
+                and pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower() == want_p
+            ):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def is_macos():
@@ -290,8 +360,19 @@ def mac_get_status(cfg):
 
 
 # ---------------- Unified Commands ----------------
+def attach_auto_switch_info(cfg, st):
+    asw = cfg.get("auto_switch", {})
+    usb_id = (asw.get("usb_id") or "").strip().lower()
+    st["auto_switch_enabled"] = bool(asw.get("enabled", False))
+    st["auto_switch_usb_id"] = usb_id
+    st["auto_switch_usb_name"] = asw.get("usb_name") or usb_id
+    st["auto_switch_usb_present"] = (is_usb_present(usb_id) if (usb_id and not is_macos()) else False)
+    return st
+
+
 def cmd_status(cfg, as_json=False):
     st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+    attach_auto_switch_info(cfg, st)
     if as_json:
         print(json.dumps(st))
     else:
@@ -304,6 +385,10 @@ def cmd_status(cfg, as_json=False):
         if all(v is not None for v in st["rgb"]):
             r, g, b = st["rgb"]
             print(f"RGB / Tone: R={r} G={g} B={b} ({st['tone']})")
+        if st["auto_switch_usb_id"]:
+            state_txt = "ON" if st["auto_switch_enabled"] else "OFF"
+            usb_txt = "connected" if st["auto_switch_usb_present"] else "disconnected"
+            print(f"Auto-USB:   {state_txt} ({st['auto_switch_usb_name']} [{st['auto_switch_usb_id']}] - {usb_txt})")
 
 
 def resolve_relative(raw, current):
@@ -506,6 +591,152 @@ def cmd_diff(cfg):
     return True
 
 
+def cmd_auto_switch(cfg, subargs):
+    asw = cfg.setdefault("auto_switch", json.loads(json.dumps(DEFAULT_CONFIG["auto_switch"])))
+    action = subargs[0].lower() if subargs else "status"
+    as_json = "--json" in subargs
+
+    if action == "list-usb":
+        for d in list_usb_devices():
+            print(f"{d['id']}  {d['name']}")
+        return True
+
+    if action == "set":
+        if len(subargs) < 2 or ":" not in subargs[1]:
+            sys.stderr.write("Usage: monitor-ctl auto-switch set <VID:PID> [Name]\n")
+            return False
+        usb_id = subargs[1].strip().lower()
+        name = " ".join(subargs[2:]).strip() if len(subargs) >= 3 else ""
+        if not name:
+            for d in list_usb_devices():
+                if d["id"] == usb_id:
+                    name = d["name"]
+                    break
+        asw["usb_id"] = usb_id
+        asw["usb_name"] = name or usb_id
+        asw["enabled"] = True
+        save_config(cfg)
+    elif action in ("on", "enable", "true", "1"):
+        asw["enabled"] = True
+        save_config(cfg)
+    elif action in ("off", "disable", "false", "0"):
+        asw["enabled"] = False
+        save_config(cfg)
+    elif action == "toggle":
+        asw["enabled"] = not bool(asw.get("enabled", False))
+        save_config(cfg)
+    elif action != "status":
+        sys.stderr.write("Usage: monitor-ctl auto-switch [status|on|off|toggle|list-usb|set <VID:PID> [Name]] [--json]\n")
+        return False
+
+    info = attach_auto_switch_info(cfg, {})
+    if as_json:
+        print(json.dumps(info))
+    else:
+        state_txt = "ON" if info["auto_switch_enabled"] else "OFF"
+        usb_txt = "connected" if info["auto_switch_usb_present"] else "disconnected"
+        print(f"auto_switch={state_txt} usb={info['auto_switch_usb_name'] or 'none'} ({info['auto_switch_usb_id'] or '-'}) present={usb_txt}")
+    return True
+
+
+def cmd_watch_usb():
+    if is_macos():
+        sys.stderr.write("monitor-ctl watch-usb is supported on Linux (udev).\n")
+        return False
+    if not shutil.which("udevadm"):
+        sys.stderr.write("Error: udevadm not found.\n")
+        return False
+
+    stop_flag = {"stop": False}
+
+    def handle_sig(signum, frame):
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    cfg = load_config()
+    asw = cfg.get("auto_switch", {})
+    last_usb_id = (asw.get("usb_id") or "").strip().lower()
+    last_present = is_usb_present(last_usb_id) if last_usb_id else False
+    print(
+        f"[odyssey-usb-watch] started: usb={asw.get('usb_name') or last_usb_id or 'none'} "
+        f"({last_usb_id or '-'}) enabled={bool(asw.get('enabled', False))} present={last_present}",
+        flush=True,
+    )
+
+    proc = subprocess.Popen(
+        ["udevadm", "monitor", "--udev", "--subsystem-match=usb"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+
+    pending_check_at = None
+    try:
+        while not stop_flag["stop"]:
+            if proc.poll() is not None:
+                break
+            timeout = 1.0
+            if pending_check_at is not None:
+                timeout = max(0.05, pending_check_at - time.monotonic())
+            ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            if ready:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if " add " in line or " remove " in line:
+                    cfg_now = load_config()
+                    debounce = float(cfg_now.get("auto_switch", {}).get("debounce_sec", 0.6))
+                    pending_check_at = time.monotonic() + max(0.2, debounce)
+
+            if pending_check_at is not None and time.monotonic() >= pending_check_at:
+                pending_check_at = None
+                cfg_now = load_config()
+                asw_now = cfg_now.get("auto_switch", {})
+                usb_id = (asw_now.get("usb_id") or "").strip().lower()
+                usb_name = asw_now.get("usb_name") or usb_id
+                if not usb_id:
+                    last_usb_id = ""
+                    last_present = False
+                    continue
+
+                now_present = is_usb_present(usb_id)
+                if usb_id != last_usb_id:
+                    last_usb_id = usb_id
+                    last_present = now_present
+                    print(
+                        f"[odyssey-usb-watch] tracking updated: {usb_name} ({usb_id}) present={now_present}",
+                        flush=True,
+                    )
+                    continue
+
+                if now_present != last_present:
+                    last_present = now_present
+                    if asw_now.get("enabled", False):
+                        target = asw_now.get("on_connect", "dp") if now_present else asw_now.get("on_disconnect", "hdmi")
+                        ev = "CONNECTED" if now_present else "DISCONNECTED"
+                        print(
+                            f"[odyssey-usb-watch] {usb_name} ({usb_id}) {ev} -> input {target}",
+                            flush=True,
+                        )
+                        cmd_input(cfg_now, target)
+                    else:
+                        print(
+                            f"[odyssey-usb-watch] {usb_name} ({usb_id}) present={now_present} (paused)",
+                            flush=True,
+                        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+    return True
+
+
 def usage():
     print(
         """monitor-ctl — Central de Controle do Monitor (Linux ddcutil + macOS m1ddc)
@@ -519,6 +750,8 @@ Uso:
   monitor-ctl tone <quente|neutro|frio>
   monitor-ctl rgb <R> <G> <B>
   monitor-ctl preset <dia|noite|jogo|filme>
+  monitor-ctl auto-switch [status|on|off|toggle|list-usb|set <VID:PID> [Name]] [--json]
+  monitor-ctl watch-usb                 # Daemon USB Switch (systemd --user)
   monitor-ctl vcp <HEX_CODE> [VALUE]
   monitor-ctl diff                      # Mapeia códigos secretos do menu OSD
   monitor-ctl off
@@ -551,6 +784,10 @@ def main():
         sys.exit(0 if cmd_rgb(cfg, args[1], args[2], args[3]) else 1)
     elif cmd in ("preset", "p") and len(args) >= 2:
         sys.exit(0 if cmd_preset(cfg, args[1]) else 1)
+    elif cmd in ("auto-switch", "autoswitch"):
+        sys.exit(0 if cmd_auto_switch(cfg, args[1:]) else 1)
+    elif cmd == "watch-usb":
+        sys.exit(0 if cmd_watch_usb() else 1)
     elif cmd == "vcp" and len(args) >= 2:
         sys.exit(0 if cmd_vcp(cfg, args[1], args[2] if len(args) >= 3 else None) else 1)
     elif cmd == "diff":
