@@ -1,0 +1,12 @@
+[Unit]
+Description=Odyssey Monitor Hub - USB Switch & Bluetooth Auto-Input Watcher
+After=graphical-session.target bluetooth.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/monitor-ctl watch
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

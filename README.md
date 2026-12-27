@@ -30,22 +30,31 @@ chmod +x install-linux.sh bin/monitor-ctl
 ```
 
 - Instala o CLI universal `monitor-ctl` em `~/.local/bin/monitor-ctl`.
-- Instala o widget nativo **Odyssey Monitor Hub** (`com.klitra.odysseyhub`) no estilo **macOS Grafite** para a barra superior do Plasma 6 (troca PC/Mac, toggle **Auto-Switch USB**, sliders de Brilho/Contraste/Nitidez, Tom de Cor RGB, 4 Perfis Rápidos e Desligar Painel).
-- Instala o serviço de usuário `odyssey-usb-watch.service` (sem `sudo`, 0% CPU em repouso) para trocar a entrada do monitor automaticamente ao apertar um **Switch USB** físico.
+- Instala o widget nativo **Odyssey Monitor Hub** (`com.klitra.odysseyhub`) no estilo **macOS Grafite** para a barra superior do Plasma 6 (troca PC/Mac, toggles **Auto-Switch USB** e **Auto-Switch Bluetooth**, sliders de Brilho/Contraste/Nitidez, Tom de Cor RGB, 4 Perfis Rápidos e Desligar Painel).
+- Instala o serviço unificado `odyssey-hub-watch.service` (sem `sudo`, 0% CPU em repouso) para trocar a entrada do monitor automaticamente via **Switch USB** e/ou **Bluetooth** (`BT1 ↔ BT2`).
 - Dica de atalho global com uma mão (mesmas teclas físicas no Linux e Mac): **`Super + Alt + D`** → `monitor-ctl input hdmi`.
 
-### Auto-Switch via Switch USB (opcional, 100% offline / imune a VPN)
+### Auto-Switch via Switch USB e Bluetooth (`BT1 ↔ BT2`, 100% offline / imune a VPN)
 
-Se você usa um Switch USB físico (ex.: com mesa de áudio ou webcam) entre o PC e o Mac, o Linux consegue detectar quando esse dispositivo USB entra ou sai do PC e trocar o monitor automaticamente nos dois sentidos (inclusive puxando de volta pela porta DisplayPort inativa no Odyssey G5):
+O daemon unificado (`monitor-ctl watch`) funciona no **Linux** (via `udevadm` + `BlueZ`) e no **macOS** (via `ioreg` + `LaunchAgent`) sem rede local e sem permissões invasivas:
+
+- **Switch USB (Linux):** detecta quando um dispositivo do seu Switch USB (ex.: mesa de áudio ou webcam) entra ou sai do PC e troca o monitor nos dois sentidos (`DP ↔ HDMI`).
+- **Bluetooth *pull-on-connect* (Linux `BT1` + macOS `BT2`):**
+  - No Linux, quando o teclado conecta no canal **`BT1`**, o PC puxa o monitor para **DisplayPort (`0x09`)**.
+  - No Mac, quando o teclado conecta no canal **`BT2`**, o Mac puxa o monitor para **HDMI (`0x06`)**.
+  - Como ambos operam por padrão em modo *pull-on-connect*, mudar o teclado para **`2.4GHz`** (jogos no PC) ou entrar em *sleep* de bateria **nunca** causa trocas acidentais, e há *cooldown* compartilhado com o Switch USB para evitar piscada dupla.
 
 ```bash
+# Switch USB (Linux)
 monitor-ctl auto-switch list-usb                      # Lista os dispositivos USB conectados (VID:PID)
-monitor-ctl auto-switch set <VID:PID> "Nome"          # Vincula o dispositivo do seu Switch USB e ativa
-monitor-ctl auto-switch off                           # Pausa (ex.: para tela dividida / PBP)
-monitor-ctl auto-switch on                            # Reativa
-```
+monitor-ctl auto-switch set <VID:PID> "Nome"          # Vincula o dispositivo do Switch USB e ativa
+monitor-ctl auto-switch toggle                        # Pausa/reativa (ou use o toggle no widget)
 
-Você também pode ligar/pausar com **1 clique** pelo toggle **Auto-Switch USB** dentro do widget da barra superior (ideal quando for usar tela dividida / PBP).
+# Bluetooth BT1 (Linux) / BT2 (macOS)
+monitor-ctl auto-bt list                              # Lista dispositivos Bluetooth pareados/conectados
+monitor-ctl auto-bt set "<MAC ou Nome>"               # Vincula o teclado/mouse e ativa pull-on-connect
+monitor-ctl auto-bt toggle                            # Pausa/reativa (ideal para tela dividida / PBP)
+```
 
 ---
 
@@ -77,6 +86,8 @@ monitor-ctl tone quente|neutro|frio    # Altera ganho RGB (Quente/Neutro/Frio)
 monitor-ctl rgb 50 43 34               # Ganho RGB manual
 monitor-ctl preset dia|noite|jogo|filme
 monitor-ctl auto-switch [status|on|off|toggle|list-usb|set <VID:PID> [Nome]]
+monitor-ctl auto-bt [status|list|set <MAC|Nome>|on|off|toggle|on-disconnect <hdmi|dp|none>]
+monitor-ctl watch                      # Daemon unificado USB Switch + Bluetooth
 monitor-ctl off                        # Desliga só o painel
 monitor-ctl vcp <HEX> [VALOR]          # Lê/grava qualquer código VCP
 monitor-ctl diff                       # Assistente interativo para mapear códigos secretos do OSD!

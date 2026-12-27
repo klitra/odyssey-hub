@@ -44,6 +44,15 @@ DEFAULT_CONFIG = {
         "on_disconnect": "hdmi",
         "debounce_sec": 0.6,
     },
+    "auto_bt": {
+        "enabled": False,
+        "device_id": "",
+        "device_name": "",
+        "on_connect": "auto",
+        "on_disconnect": "",
+        "cooldown_sec": 8.0,
+        "idle_guard_sec": 45,
+    },
     "presets": {
         "dia": {
             "label": "Dia",
@@ -140,6 +149,8 @@ def is_usb_present(usb_id):
     if not usb_id or ":" not in usb_id:
         return False
     want_v, want_p = [x.strip().lower() for x in usb_id.split(":", 1)]
+    if is_macos():
+        return mac_is_usb_present(want_v, want_p)
     usb_root = Path("/sys/bus/usb/devices")
     if not usb_root.exists():
         return False
@@ -157,6 +168,137 @@ def is_usb_present(usb_id):
         except Exception:
             continue
     return False
+
+
+def norm_bt_id(s):
+    return re.sub(r"[^0-9a-f]", "", (s or "").lower())
+
+
+def is_mac_address(s):
+    return bool(re.fullmatch(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", (s or "").strip()))
+
+
+def resolve_bt_target(raw_val, default_target):
+    v = (raw_val or "").strip().lower()
+    if v == "auto":
+        return default_target
+    if v in ("none", "off", ""):
+        return ""
+    return v
+
+
+def linux_list_bt_devices():
+    devices = []
+    if not shutil.which("bluetoothctl"):
+        return devices
+    proc = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True)
+    for line in proc.stdout.splitlines():
+        m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.+)", line.strip())
+        if m:
+            mac, name = m.group(1).upper(), m.group(2).strip()
+            devices.append({"id": mac, "name": name, "connected": linux_is_bt_connected(mac, name)})
+    return devices
+
+
+def linux_is_bt_connected(device_id, device_name=""):
+    dev_id = (device_id or "").strip().upper()
+    if is_mac_address(dev_id):
+        if shutil.which("gdbus"):
+            path = f"/org/bluez/hci0/dev_{dev_id.replace(':', '_').replace('-', '_')}"
+            proc = subprocess.run(
+                [
+                    "gdbus", "call", "--system",
+                    "--dest", "org.bluez",
+                    "--object-path", path,
+                    "--method", "org.freedesktop.DBus.Properties.Get",
+                    "org.bluez.Device1", "Connected",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                return "<true>" in proc.stdout.lower()
+        if shutil.which("bluetoothctl"):
+            proc = subprocess.run(["bluetoothctl", "info", dev_id], capture_output=True, text=True)
+            return bool(re.search(r"^\s*Connected:\s*yes\b", proc.stdout, re.M | re.I))
+        return False
+
+    if device_name and shutil.which("bluetoothctl"):
+        proc = subprocess.run(["bluetoothctl", "devices", "Connected"], capture_output=True, text=True)
+        return device_name.lower() in proc.stdout.lower()
+    return False
+
+
+def mac_list_bt_devices():
+    devices = []
+    if not shutil.which("ioreg"):
+        return devices
+    proc = subprocess.run(["ioreg", "-r", "-c", "IOHIDDevice", "-l"], capture_output=True, text=True)
+    seen = set()
+    for block in proc.stdout.split("+-o "):
+        m_tr = re.search(r'"Transport"\s*=\s*"([^"]+)"', block)
+        if not m_tr or "bluetooth" not in m_tr.group(1).lower():
+            continue
+        m_prod = re.search(r'"Product"\s*=\s*"([^"]+)"', block)
+        m_addr = re.search(r'"DeviceAddress"\s*=\s*"([^"]+)"', block) or re.search(
+            r'"SerialNumber"\s*=\s*"([0-9a-fA-F:-]{12,17})"', block
+        )
+        name = m_prod.group(1).strip() if m_prod else ""
+        addr = m_addr.group(1).strip().upper().replace("-", ":") if m_addr else ""
+        if not name and not addr:
+            continue
+        key = norm_bt_id(addr) or name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        devices.append({"id": addr or name, "name": name or addr, "connected": True})
+    return devices
+
+
+def mac_is_bt_connected(device_id, device_name=""):
+    want_id = norm_bt_id(device_id) if is_mac_address(device_id) else ""
+    want_name = (device_name or ("" if want_id else device_id) or "").strip().lower()
+    if not want_id and not want_name:
+        return False
+    for d in mac_list_bt_devices():
+        if want_id and norm_bt_id(d.get("id", "")) == want_id:
+            return True
+        if want_name and want_name in (d.get("name") or "").lower():
+            return True
+    return False
+
+
+def mac_is_usb_present(want_v, want_p):
+    if not shutil.which("ioreg"):
+        return False
+    try:
+        v_dec = int(want_v, 16)
+        p_dec = int(want_p, 16)
+    except ValueError:
+        return False
+    proc = subprocess.run(["ioreg", "-p", "IOUSB", "-l"], capture_output=True, text=True)
+    for block in proc.stdout.split("+-o "):
+        mv = re.search(r'"idVendor"\s*=\s*(\d+)', block)
+        mp = re.search(r'"idProduct"\s*=\s*(\d+)', block)
+        if mv and mp and int(mv.group(1)) == v_dec and int(mp.group(1)) == p_dec:
+            return True
+    return False
+
+
+def mac_idle_seconds():
+    if not shutil.which("ioreg"):
+        return 0
+    proc = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True)
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', proc.stdout)
+    return int(int(m.group(1)) / 1_000_000_000) if m else 0
+
+
+def list_bt_devices():
+    return mac_list_bt_devices() if is_macos() else linux_list_bt_devices()
+
+
+def is_bt_connected(device_id, device_name=""):
+    return mac_is_bt_connected(device_id, device_name) if is_macos() else linux_is_bt_connected(device_id, device_name)
 
 
 def is_macos():
@@ -366,7 +508,18 @@ def attach_auto_switch_info(cfg, st):
     st["auto_switch_enabled"] = bool(asw.get("enabled", False))
     st["auto_switch_usb_id"] = usb_id
     st["auto_switch_usb_name"] = asw.get("usb_name") or usb_id
-    st["auto_switch_usb_present"] = (is_usb_present(usb_id) if (usb_id and not is_macos()) else False)
+    st["auto_switch_usb_present"] = (is_usb_present(usb_id) if usb_id else False)
+
+    abt = cfg.get("auto_bt", {})
+    bt_id = (abt.get("device_id") or "").strip()
+    bt_name = (abt.get("device_name") or bt_id).strip()
+    default_conn = "hdmi" if is_macos() else "dp"
+    st["auto_bt_enabled"] = bool(abt.get("enabled", False))
+    st["auto_bt_device_id"] = bt_id
+    st["auto_bt_device_name"] = bt_name
+    st["auto_bt_connected"] = (is_bt_connected(bt_id, bt_name) if (bt_id or bt_name) else False)
+    st["auto_bt_on_connect"] = resolve_bt_target(abt.get("on_connect", "auto"), default_conn)
+    st["auto_bt_on_disconnect"] = resolve_bt_target(abt.get("on_disconnect", ""), "")
     return st
 
 
@@ -389,6 +542,10 @@ def cmd_status(cfg, as_json=False):
             state_txt = "ON" if st["auto_switch_enabled"] else "OFF"
             usb_txt = "connected" if st["auto_switch_usb_present"] else "disconnected"
             print(f"Auto-USB:   {state_txt} ({st['auto_switch_usb_name']} [{st['auto_switch_usb_id']}] - {usb_txt})")
+        if st["auto_bt_device_id"] or st["auto_bt_device_name"]:
+            state_txt = "ON" if st["auto_bt_enabled"] else "OFF"
+            bt_txt = "connected" if st["auto_bt_connected"] else "disconnected"
+            print(f"Auto-BT:    {state_txt} ({st['auto_bt_device_name']} [{st['auto_bt_device_id']}] - {bt_txt})")
 
 
 def resolve_relative(raw, current):
@@ -639,14 +796,82 @@ def cmd_auto_switch(cfg, subargs):
     return True
 
 
-def cmd_watch_usb():
-    if is_macos():
-        sys.stderr.write("monitor-ctl watch-usb is supported on Linux (udev).\n")
-        return False
-    if not shutil.which("udevadm"):
-        sys.stderr.write("Error: udevadm not found.\n")
+def cmd_auto_bt(cfg, subargs):
+    abt = cfg.setdefault("auto_bt", json.loads(json.dumps(DEFAULT_CONFIG["auto_bt"])))
+    action = subargs[0].lower() if subargs else "status"
+    as_json = "--json" in subargs
+
+    if action in ("list", "list-bt"):
+        devs = list_bt_devices()
+        if not devs:
+            print("Nenhum dispositivo Bluetooth encontrado.")
+        for d in devs:
+            st_txt = "connected" if d.get("connected") else "paired"
+            print(f"{d['id']}  {d['name']}  ({st_txt})")
+        return True
+
+    if action == "set":
+        if len(subargs) < 2:
+            sys.stderr.write("Usage: monitor-ctl auto-bt set <MAC_OR_NAME> [Display Name]\n")
+            return False
+        raw_id = subargs[1].strip()
+        extra_name = " ".join(a for a in subargs[2:] if a != "--json").strip()
+        if is_mac_address(raw_id):
+            dev_id = raw_id.upper().replace("-", ":")
+            name = extra_name
+            if not name:
+                for d in list_bt_devices():
+                    if norm_bt_id(d["id"]) == norm_bt_id(dev_id):
+                        name = d["name"]
+                        break
+            abt["device_id"] = dev_id
+            abt["device_name"] = name or dev_id
+        else:
+            full_name = " ".join(a for a in subargs[1:] if a != "--json").strip()
+            matched_id = ""
+            for d in list_bt_devices():
+                if full_name.lower() in (d.get("name") or "").lower():
+                    matched_id = d["id"]
+                    full_name = d["name"]
+                    break
+            abt["device_id"] = matched_id or full_name
+            abt["device_name"] = full_name
+        abt["enabled"] = True
+        save_config(cfg)
+    elif action in ("on", "enable", "true", "1"):
+        abt["enabled"] = True
+        save_config(cfg)
+    elif action in ("off", "disable", "false", "0"):
+        abt["enabled"] = False
+        save_config(cfg)
+    elif action == "toggle":
+        abt["enabled"] = not bool(abt.get("enabled", False))
+        save_config(cfg)
+    elif action in ("on-disconnect", "disconnect-action") and len(subargs) >= 2:
+        val = subargs[1].strip().lower()
+        abt["on_disconnect"] = "" if val in ("none", "off", "clear") else val
+        save_config(cfg)
+    elif action != "status":
+        sys.stderr.write(
+            "Usage: monitor-ctl auto-bt [status|list|set <MAC_OR_NAME> [Name]|on|off|toggle|on-disconnect <hdmi|dp|none>] [--json]\n"
+        )
         return False
 
+    info = attach_auto_switch_info(cfg, {})
+    if as_json:
+        print(json.dumps(info))
+    else:
+        state_txt = "ON" if info["auto_bt_enabled"] else "OFF"
+        bt_txt = "connected" if info["auto_bt_connected"] else "disconnected"
+        print(
+            f"auto_bt={state_txt} device={info['auto_bt_device_name'] or 'none'} "
+            f"({info['auto_bt_device_id'] or '-'}) status={bt_txt} "
+            f"on_connect={info['auto_bt_on_connect'] or 'none'} on_disconnect={info['auto_bt_on_disconnect'] or 'none'}"
+        )
+    return True
+
+
+def linux_watch():
     stop_flag = {"stop": False}
 
     def handle_sig(signum, frame):
@@ -657,84 +882,268 @@ def cmd_watch_usb():
 
     cfg = load_config()
     asw = cfg.get("auto_switch", {})
+    abt = cfg.get("auto_bt", {})
+
     last_usb_id = (asw.get("usb_id") or "").strip().lower()
-    last_present = is_usb_present(last_usb_id) if last_usb_id else False
+    last_usb_present = is_usb_present(last_usb_id) if last_usb_id else False
+
+    last_bt_id = (abt.get("device_id") or "").strip()
+    last_bt_name = (abt.get("device_name") or last_bt_id).strip()
+    last_bt_connected = is_bt_connected(last_bt_id, last_bt_name) if (last_bt_id or last_bt_name) else False
+
+    last_action = {"target": None, "ts": 0.0}
+
     print(
-        f"[odyssey-usb-watch] started: usb={asw.get('usb_name') or last_usb_id or 'none'} "
-        f"({last_usb_id or '-'}) enabled={bool(asw.get('enabled', False))} present={last_present}",
+        f"[odyssey-watch] started (linux): "
+        f"usb={asw.get('usb_name') or last_usb_id or 'none'} (enabled={bool(asw.get('enabled'))}, present={last_usb_present}) | "
+        f"bt={last_bt_name or 'none'} (enabled={bool(abt.get('enabled'))}, connected={last_bt_connected})",
         flush=True,
     )
 
-    proc = subprocess.Popen(
-        ["udevadm", "monitor", "--udev", "--subsystem-match=usb"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
-    )
+    procs = []
+    usb_proc = None
+    bt_proc = None
 
-    pending_check_at = None
+    if shutil.which("udevadm"):
+        usb_proc = subprocess.Popen(
+            ["udevadm", "monitor", "--udev", "--subsystem-match=usb"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        procs.append(usb_proc)
+
+    if shutil.which("gdbus"):
+        bt_proc = subprocess.Popen(
+            ["gdbus", "monitor", "--system", "--dest", "org.bluez"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        procs.append(bt_proc)
+
+    if not procs:
+        sys.stderr.write("Error: neither udevadm nor gdbus found.\n")
+        return False
+
+    def trigger_input(cfg_now, source_tag, target, cooldown_sec):
+        now = time.monotonic()
+        if not target:
+            return
+        if last_action["target"] == target and (now - last_action["ts"]) < cooldown_sec:
+            print(
+                f"[odyssey-watch] {source_tag} -> input {target} skipped (cooldown {now - last_action['ts']:.1f}s < {cooldown_sec}s)",
+                flush=True,
+            )
+            return
+        print(f"[odyssey-watch] {source_tag} -> switching input to {target}", flush=True)
+        if cmd_input(cfg_now, target):
+            last_action["target"] = target
+            last_action["ts"] = time.monotonic()
+
+    pending_usb_at = None
+    pending_bt_at = None
+
     try:
         while not stop_flag["stop"]:
-            if proc.poll() is not None:
+            streams = [p.stdout for p in procs if p.poll() is None and p.stdout is not None]
+            if not streams:
                 break
-            timeout = 1.0
-            if pending_check_at is not None:
-                timeout = max(0.05, pending_check_at - time.monotonic())
-            ready, _, _ = select.select([proc.stdout], [], [], timeout)
-            if ready:
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                if " add " in line or " remove " in line:
-                    cfg_now = load_config()
-                    debounce = float(cfg_now.get("auto_switch", {}).get("debounce_sec", 0.6))
-                    pending_check_at = time.monotonic() + max(0.2, debounce)
 
-            if pending_check_at is not None and time.monotonic() >= pending_check_at:
-                pending_check_at = None
+            now = time.monotonic()
+            deadlines = [t for t in (pending_usb_at, pending_bt_at) if t is not None]
+            timeout = min([1.0] + [max(0.05, d - now) for d in deadlines])
+
+            ready, _, _ = select.select(streams, [], [], timeout)
+            for st in ready:
+                line = st.readline()
+                if not line:
+                    continue
+                if usb_proc and st is usb_proc.stdout:
+                    if " add " in line or " remove " in line:
+                        cfg_now = load_config()
+                        debounce = float(cfg_now.get("auto_switch", {}).get("debounce_sec", 0.6))
+                        pending_usb_at = time.monotonic() + max(0.2, debounce)
+                elif bt_proc and st is bt_proc.stdout:
+                    if "Connected" in line or "PropertiesChanged" in line:
+                        pending_bt_at = time.monotonic() + 0.35
+
+            now = time.monotonic()
+
+            if pending_usb_at is not None and now >= pending_usb_at:
+                pending_usb_at = None
                 cfg_now = load_config()
                 asw_now = cfg_now.get("auto_switch", {})
+                cooldown = float(cfg_now.get("auto_bt", {}).get("cooldown_sec", 8.0))
                 usb_id = (asw_now.get("usb_id") or "").strip().lower()
                 usb_name = asw_now.get("usb_name") or usb_id
                 if not usb_id:
                     last_usb_id = ""
-                    last_present = False
-                    continue
+                    last_usb_present = False
+                else:
+                    now_present = is_usb_present(usb_id)
+                    if usb_id != last_usb_id:
+                        last_usb_id = usb_id
+                        last_usb_present = now_present
+                        print(f"[odyssey-watch] USB tracking updated: {usb_name} ({usb_id}) present={now_present}", flush=True)
+                    elif now_present != last_usb_present:
+                        last_usb_present = now_present
+                        if asw_now.get("enabled", False):
+                            target = asw_now.get("on_connect", "dp") if now_present else asw_now.get("on_disconnect", "hdmi")
+                            ev = "CONNECTED" if now_present else "DISCONNECTED"
+                            trigger_input(cfg_now, f"USB {usb_name} {ev}", target, cooldown)
+                        else:
+                            print(f"[odyssey-watch] USB {usb_name} present={now_present} (paused)", flush=True)
 
-                now_present = is_usb_present(usb_id)
-                if usb_id != last_usb_id:
-                    last_usb_id = usb_id
-                    last_present = now_present
-                    print(
-                        f"[odyssey-usb-watch] tracking updated: {usb_name} ({usb_id}) present={now_present}",
-                        flush=True,
-                    )
-                    continue
-
-                if now_present != last_present:
-                    last_present = now_present
-                    if asw_now.get("enabled", False):
-                        target = asw_now.get("on_connect", "dp") if now_present else asw_now.get("on_disconnect", "hdmi")
-                        ev = "CONNECTED" if now_present else "DISCONNECTED"
-                        print(
-                            f"[odyssey-usb-watch] {usb_name} ({usb_id}) {ev} -> input {target}",
-                            flush=True,
-                        )
-                        cmd_input(cfg_now, target)
-                    else:
-                        print(
-                            f"[odyssey-usb-watch] {usb_name} ({usb_id}) present={now_present} (paused)",
-                            flush=True,
-                        )
+            if pending_bt_at is not None and now >= pending_bt_at:
+                pending_bt_at = None
+                cfg_now = load_config()
+                abt_now = cfg_now.get("auto_bt", {})
+                cooldown = float(abt_now.get("cooldown_sec", 8.0))
+                bt_id = (abt_now.get("device_id") or "").strip()
+                bt_name = (abt_now.get("device_name") or bt_id).strip()
+                if not (bt_id or bt_name):
+                    last_bt_id = ""
+                    last_bt_name = ""
+                    last_bt_connected = False
+                else:
+                    now_conn = is_bt_connected(bt_id, bt_name)
+                    if bt_id != last_bt_id or bt_name != last_bt_name:
+                        last_bt_id = bt_id
+                        last_bt_name = bt_name
+                        last_bt_connected = now_conn
+                        print(f"[odyssey-watch] BT tracking updated: {bt_name} ({bt_id}) connected={now_conn}", flush=True)
+                    elif now_conn != last_bt_connected:
+                        last_bt_connected = now_conn
+                        if abt_now.get("enabled", False):
+                            if now_conn:
+                                target = resolve_bt_target(abt_now.get("on_connect", "auto"), "dp")
+                                trigger_input(cfg_now, f"BT {bt_name} CONNECTED", target, cooldown)
+                            else:
+                                target = resolve_bt_target(abt_now.get("on_disconnect", ""), "")
+                                if target:
+                                    trigger_input(cfg_now, f"BT {bt_name} DISCONNECTED", target, cooldown)
+                                else:
+                                    print(f"[odyssey-watch] BT {bt_name} DISCONNECTED (pull-only mode, ignoring)", flush=True)
+                        else:
+                            print(f"[odyssey-watch] BT {bt_name} connected={now_conn} (paused)", flush=True)
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                proc.kill()
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    p.kill()
     return True
+
+
+def mac_watch():
+    stop_flag = {"stop": False}
+
+    def handle_sig(signum, frame):
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    cfg = load_config()
+    asw = cfg.get("auto_switch", {})
+    abt = cfg.get("auto_bt", {})
+
+    last_bt_id = (abt.get("device_id") or "").strip()
+    last_bt_name = (abt.get("device_name") or last_bt_id).strip()
+    last_bt_connected = is_bt_connected(last_bt_id, last_bt_name) if (last_bt_id or last_bt_name) else False
+
+    last_usb_id = (asw.get("usb_id") or "").strip().lower()
+    last_usb_present = is_usb_present(last_usb_id) if last_usb_id else False
+    last_usb_change_ts = 0.0
+    last_action = {"target": None, "ts": 0.0}
+
+    print(
+        f"[odyssey-watch] started (macos): "
+        f"bt={last_bt_name or 'none'} (enabled={bool(abt.get('enabled'))}, connected={last_bt_connected}) | "
+        f"usb_cooldown_id={last_usb_id or 'none'} (present={last_usb_present})",
+        flush=True,
+    )
+
+    while not stop_flag["stop"]:
+        time.sleep(1.0)
+        if stop_flag["stop"]:
+            break
+
+        cfg_now = load_config()
+        asw_now = cfg_now.get("auto_switch", {})
+        abt_now = cfg_now.get("auto_bt", {})
+        cooldown = float(abt_now.get("cooldown_sec", 8.0))
+        idle_guard = int(abt_now.get("idle_guard_sec", 45))
+
+        # Track USB Switch arrival/departure on Mac to avoid double-blinking when Fedora already switched
+        usb_id = (asw_now.get("usb_id") or "").strip().lower()
+        if usb_id:
+            now_usb = is_usb_present(usb_id)
+            if usb_id != last_usb_id:
+                last_usb_id = usb_id
+                last_usb_present = now_usb
+            elif now_usb != last_usb_present:
+                last_usb_present = now_usb
+                last_usb_change_ts = time.monotonic()
+                print(f"[odyssey-watch] USB {usb_id} present={now_usb} (cooldown armed for {cooldown}s)", flush=True)
+
+        bt_id = (abt_now.get("device_id") or "").strip()
+        bt_name = (abt_now.get("device_name") or bt_id).strip()
+        if not (bt_id or bt_name):
+            last_bt_id = ""
+            last_bt_name = ""
+            last_bt_connected = False
+            continue
+
+        now_conn = is_bt_connected(bt_id, bt_name)
+        if bt_id != last_bt_id or bt_name != last_bt_name:
+            last_bt_id = bt_id
+            last_bt_name = bt_name
+            last_bt_connected = now_conn
+            print(f"[odyssey-watch] BT tracking updated: {bt_name} ({bt_id}) connected={now_conn}", flush=True)
+            continue
+
+        if now_conn != last_bt_connected:
+            last_bt_connected = now_conn
+            if not abt_now.get("enabled", False):
+                print(f"[odyssey-watch] BT {bt_name} connected={now_conn} (paused)", flush=True)
+                continue
+
+            now = time.monotonic()
+            if (now - last_usb_change_ts) < cooldown:
+                print(f"[odyssey-watch] BT {bt_name} connected={now_conn} skipped (USB switch cooldown)", flush=True)
+                continue
+
+            if now_conn:
+                target = resolve_bt_target(abt_now.get("on_connect", "auto"), "hdmi")
+                if target and not (last_action["target"] == target and (now - last_action["ts"]) < cooldown):
+                    print(f"[odyssey-watch] BT {bt_name} CONNECTED -> switching input to {target}", flush=True)
+                    if cmd_input(cfg_now, target):
+                        last_action["target"] = target
+                        last_action["ts"] = time.monotonic()
+            else:
+                target = resolve_bt_target(abt_now.get("on_disconnect", ""), "")
+                if not target:
+                    print(f"[odyssey-watch] BT {bt_name} DISCONNECTED (pull-only mode, ignoring)", flush=True)
+                else:
+                    idle_s = mac_idle_seconds()
+                    if idle_s >= idle_guard:
+                        print(f"[odyssey-watch] BT {bt_name} DISCONNECTED skipped (battery sleep guard: idle {idle_s}s >= {idle_guard}s)", flush=True)
+                    elif not (last_action["target"] == target and (now - last_action["ts"]) < cooldown):
+                        print(f"[odyssey-watch] BT {bt_name} DISCONNECTED (idle {idle_s}s) -> switching input to {target}", flush=True)
+                        if cmd_input(cfg_now, target):
+                            last_action["target"] = target
+                            last_action["ts"] = time.monotonic()
+    return True
+
+
+def cmd_watch():
+    return mac_watch() if is_macos() else linux_watch()
 
 
 def usage():
@@ -751,7 +1160,8 @@ Uso:
   monitor-ctl rgb <R> <G> <B>
   monitor-ctl preset <dia|noite|jogo|filme>
   monitor-ctl auto-switch [status|on|off|toggle|list-usb|set <VID:PID> [Name]] [--json]
-  monitor-ctl watch-usb                 # Daemon USB Switch (systemd --user)
+  monitor-ctl auto-bt [status|list|set <MAC_OR_NAME> [Name]|on|off|toggle|on-disconnect <hdmi|dp|none>] [--json]
+  monitor-ctl watch                     # Daemon unificado USB Switch + Bluetooth (Linux & macOS)
   monitor-ctl vcp <HEX_CODE> [VALUE]
   monitor-ctl diff                      # Mapeia códigos secretos do menu OSD
   monitor-ctl off
@@ -786,8 +1196,10 @@ def main():
         sys.exit(0 if cmd_preset(cfg, args[1]) else 1)
     elif cmd in ("auto-switch", "autoswitch"):
         sys.exit(0 if cmd_auto_switch(cfg, args[1:]) else 1)
-    elif cmd == "watch-usb":
-        sys.exit(0 if cmd_watch_usb() else 1)
+    elif cmd in ("auto-bt", "autobt"):
+        sys.exit(0 if cmd_auto_bt(cfg, args[1:]) else 1)
+    elif cmd in ("watch", "watch-usb", "watch-bt"):
+        sys.exit(0 if cmd_watch() else 1)
     elif cmd == "vcp" and len(args) >= 2:
         sys.exit(0 if cmd_vcp(cfg, args[1], args[2] if len(args) >= 3 else None) else 1)
     elif cmd == "diff":

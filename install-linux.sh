@@ -27,14 +27,18 @@ if command -v kpackagetool6 >/dev/null 2>&1; then
   fi
 fi
 
-# Instala serviço de usuário opcional para Auto-Switch via Switch USB (0% CPU idle)
-if [ -f "$REPO_DIR/systemd/odyssey-usb-watch.service" ] && command -v systemctl >/dev/null 2>&1; then
-  echo "==> Instalando serviço systemd --user (odyssey-usb-watch.service)..."
+# Instala serviço unificado de usuário (USB Switch + Bluetooth Auto-Switch, 0% CPU idle)
+if [ -f "$REPO_DIR/systemd/odyssey-hub-watch.service" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "==> Instalando serviço systemd --user (odyssey-hub-watch.service)..."
   mkdir -p "$HOME/.config/systemd/user"
-  cp "$REPO_DIR/systemd/odyssey-usb-watch.service" "$HOME/.config/systemd/user/odyssey-usb-watch.service"
+  if systemctl --user is-enabled odyssey-usb-watch.service >/dev/null 2>&1 || [ -f "$HOME/.config/systemd/user/odyssey-usb-watch.service" ]; then
+    systemctl --user disable --now odyssey-usb-watch.service >/dev/null 2>&1 || true
+    rm -f "$HOME/.config/systemd/user/odyssey-usb-watch.service"
+  fi
+  cp "$REPO_DIR/systemd/odyssey-hub-watch.service" "$HOME/.config/systemd/user/odyssey-hub-watch.service"
   systemctl --user daemon-reload
-  systemctl --user enable odyssey-usb-watch.service
-  systemctl --user restart odyssey-usb-watch.service
+  systemctl --user enable odyssey-hub-watch.service
+  systemctl --user restart odyssey-hub-watch.service
 fi
 
 "$HOME/.local/bin/monitor-ctl" status || true
