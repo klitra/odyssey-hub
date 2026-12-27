@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "klitra"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Central de controle DDC/CI estilo macOS Grafite (Brilho, Contraste, Nitidez, Tom RGB, Perfis e Troca de Entrada PC/Mac)",
+        "Icon": "video-display-symbolic",
+        "Id": "com.klitra.odysseyhub",
+        "License": "MIT",
+        "Name": "Odyssey Monitor Hub",
+        "Version": "1.1.0",
+        "Website": "https://github.com/klitra/odyssey-hub"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

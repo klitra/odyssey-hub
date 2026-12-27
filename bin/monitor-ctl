@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""
+odyssey-hub / monitor-ctl — Universal DDC/CI monitor control hub
+Supports Linux (ddcutil) and macOS Apple Silicon (m1ddc) with shared presets.
+"""
+
+import json
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "odyssey-hub"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+CACHE_FILE = Path.home() / ".cache" / "odyssey-hub-bus.json"
+
+SCAN_CODES = [
+    "10", "12", "14", "16", "18", "1A", "60", "87",
+    "CA", "DB", "DC", "E0", "E1", "E2", "E5", "E6",
+    "E9", "F3", "F5", "F7", "FE",
+]
+
+DEFAULT_CONFIG = {
+    "model": "LC34G55T",
+    "inputs": {
+        "dp": "0x09",
+        "hdmi": "0x06",
+    },
+    "tones": {
+        "quente": {"color_preset": "0x03", "rgb": [50, 43, 34]},
+        "neutro": {"color_preset": "0x05", "rgb": [50, 50, 50]},
+        "frio":   {"color_preset": "0x08", "rgb": [44, 48, 55]},
+    },
+    "presets": {
+        "dia": {
+            "label": "Dia",
+            "brightness": 75,
+            "contrast": 70,
+            "sharpness": 60,
+            "tone": "neutro",
+        },
+        "noite": {
+            "label": "Noite",
+            "brightness": 20,
+            "contrast": 60,
+            "sharpness": 60,
+            "tone": "quente",
+            "rgb_off_linux": True,
+        },
+        "jogo": {
+            "label": "Jogo",
+            "brightness": 85,
+            "contrast": 75,
+            "sharpness": 68,
+            "tone": "neutro",
+        },
+        "filme": {
+            "label": "Filme",
+            "brightness": 60,
+            "contrast": 75,
+            "sharpness": 56,
+            "color_preset": "0x05",
+            "rgb": [50, 48, 46],
+        },
+    },
+}
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.exists():
+        try:
+            user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            for k, v in user_cfg.items():
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+        except Exception:
+            pass
+    return cfg
+
+
+def ensure_config():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+
+
+def is_macos():
+    return platform.system() == "Darwin"
+
+
+def parse_hex_int(val):
+    if isinstance(val, int):
+        return val
+    s = str(val).strip().lower()
+    return int(s, 16) if s.startswith("0x") else int(s)
+
+
+def clamp(v, lo=0, hi=100):
+    return max(lo, min(hi, int(v)))
+
+
+# ---------------- Linux (ddcutil) backend ----------------
+def save_bus_cache(model, bus):
+    try:
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_FILE.write_text(json.dumps({"model": model, "bus": bus}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def detect_ddc_bus(model):
+    if CACHE_FILE.exists():
+        try:
+            cached = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if cached.get("model") == model and cached.get("bus"):
+                bus = str(cached["bus"])
+                if Path(f"/dev/i2c-{bus}").exists():
+                    return bus
+        except Exception:
+            pass
+
+    proc = subprocess.run(["ddcutil", "detect", "--brief"], capture_output=True, text=True)
+    text = proc.stdout + "\n" + proc.stderr
+    current_bus = None
+    fallback_bus = None
+    for line in text.splitlines():
+        m = re.search(r"/dev/i2c-(\d+)", line)
+        if m:
+            current_bus = m.group(1)
+            if fallback_bus is None:
+                fallback_bus = current_bus
+        if model and model.lower() in line.lower() and current_bus:
+            save_bus_cache(model, current_bus)
+            return current_bus
+
+    if fallback_bus:
+        save_bus_cache(model, fallback_bus)
+        return fallback_bus
+    return None
+
+
+def ddc_cmd(cfg, *args, noverify=False):
+    bus = detect_ddc_bus(cfg.get("model", ""))
+    cmd = ["ddcutil", "--sleep-multiplier", ".2"]
+    if bus:
+        cmd += ["--bus", bus]
+    elif cfg.get("model"):
+        cmd += ["--model", cfg["model"]]
+    if noverify:
+        cmd.append("--noverify")
+    cmd += list(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 and bus:
+        try:
+            CACHE_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        retry = ["ddcutil", "--sleep-multiplier", ".2"]
+        if cfg.get("model"):
+            retry += ["--model", cfg["model"]]
+        if noverify:
+            retry.append("--noverify")
+        retry += list(args)
+        proc = subprocess.run(retry, capture_output=True, text=True)
+    return proc
+
+
+def linux_set_vcp(cfg, code, value, noverify=False):
+    proc = ddc_cmd(cfg, "setvcp", str(code), str(value), noverify=noverify)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or f"ddcutil failed for {code}={value}\n")
+        return False
+    return True
+
+
+def detect_tone_name(cfg, rgb):
+    if not rgb or len(rgb) != 3:
+        return "custom"
+    for tname, tdata in cfg.get("tones", {}).items():
+        trgb = tdata.get("rgb")
+        if trgb and all(abs(int(rgb[i]) - int(trgb[i])) <= 2 for i in range(3)):
+            return tname
+    return "custom"
+
+
+def linux_get_status(cfg):
+    proc = ddc_cmd(cfg, "getvcp", "10", "12", "16", "18", "1A", "60", "87")
+    out = proc.stdout
+    res = {
+        "os": "linux",
+        "model": cfg.get("model", ""),
+        "brightness": None,
+        "contrast": None,
+        "sharpness": None,
+        "rgb": [None, None, None],
+        "tone": "custom",
+        "input_hex": None,
+        "input": "unknown",
+    }
+
+    m = re.search(r"VCP code 0x10.*?current value =\s*(\d+)", out)
+    if m:
+        res["brightness"] = int(m.group(1))
+    m = re.search(r"VCP code 0x12.*?current value =\s*(\d+)", out)
+    if m:
+        res["contrast"] = int(m.group(1))
+    for idx, code in enumerate(["16", "18", "1a"]):
+        m = re.search(rf"VCP code 0x{code}.*?current value =\s*(\d+)", out, re.I)
+        if m:
+            res["rgb"][idx] = int(m.group(1))
+    if all(v is not None for v in res["rgb"]):
+        res["tone"] = detect_tone_name(cfg, res["rgb"])
+
+    # Samsung LC34G55T sharpness: raw 0..25 maps to 0..100% (step 4)
+    m = re.search(r"VCP code 0x87.*?sl=(0x[0-9a-fA-F]+)", out)
+    if m:
+        raw_sharp = parse_hex_int(m.group(1))
+        res["sharpness"] = clamp(raw_sharp * 4, 0, 100)
+    else:
+        m2 = re.search(r"VCP code 0x87.*?current value =\s*(\d+)", out)
+        if m2:
+            raw_sharp = int(m2.group(1))
+            res["sharpness"] = clamp(raw_sharp * 4 if raw_sharp <= 25 else raw_sharp, 0, 100)
+
+    m = re.search(r"VCP code 0x60.*?sl=(0x[0-9a-fA-F]+)", out)
+    if m:
+        hx = m.group(1).lower()
+        res["input_hex"] = hx
+        for k, v in cfg["inputs"].items():
+            if parse_hex_int(v) == parse_hex_int(hx):
+                res["input"] = k
+                break
+    return res
+
+
+# ---------------- macOS (m1ddc) backend ----------------
+def m1ddc_bin():
+    for cand in [shutil.which("m1ddc"), "/opt/homebrew/bin/m1ddc", "/usr/local/bin/m1ddc"]:
+        if cand and Path(cand).exists():
+            return cand
+    return None
+
+
+def mac_cmd(*args):
+    exe = m1ddc_bin()
+    if not exe:
+        sys.stderr.write("Error: m1ddc not found. Install with: brew install m1ddc\n")
+        sys.exit(1)
+    return subprocess.run([exe, *args], capture_output=True, text=True)
+
+
+def mac_get_status(cfg):
+    res = {
+        "os": "macos",
+        "model": cfg.get("model", ""),
+        "brightness": None,
+        "contrast": None,
+        "sharpness": None,
+        "rgb": [None, None, None],
+        "tone": "custom",
+        "input_hex": None,
+        "input": "unknown",
+    }
+    pb = mac_cmd("get", "luminance")
+    if pb.returncode == 0 and pb.stdout.strip().isdigit():
+        res["brightness"] = int(pb.stdout.strip())
+    pc = mac_cmd("get", "contrast")
+    if pc.returncode == 0 and pc.stdout.strip().isdigit():
+        res["contrast"] = int(pc.stdout.strip())
+    for idx, ch in enumerate(["red", "green", "blue"]):
+        pr = mac_cmd("get", ch)
+        if pr.returncode == 0 and pr.stdout.strip().isdigit():
+            res["rgb"][idx] = int(pr.stdout.strip())
+    if all(v is not None for v in res["rgb"]):
+        res["tone"] = detect_tone_name(cfg, res["rgb"])
+    pi = mac_cmd("get", "input")
+    if pi.returncode == 0 and pi.stdout.strip().isdigit():
+        val = int(pi.stdout.strip())
+        res["input_hex"] = f"0x{val:02x}"
+        for k, v in cfg["inputs"].items():
+            if parse_hex_int(v) == val:
+                res["input"] = k
+                break
+    return res
+
+
+# ---------------- Unified Commands ----------------
+def cmd_status(cfg, as_json=False):
+    st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+    if as_json:
+        print(json.dumps(st))
+    else:
+        print(f"Monitor:    {st['model']} ({st['os']})")
+        print(f"Input:      {st['input'].upper()} ({st['input_hex'] or '?'})")
+        print(f"Brightness: {st['brightness']}%")
+        print(f"Contrast:   {st['contrast']}%")
+        if st["sharpness"] is not None:
+            print(f"Sharpness:  {st['sharpness']}%")
+        if all(v is not None for v in st["rgb"]):
+            r, g, b = st["rgb"]
+            print(f"RGB / Tone: R={r} G={g} B={b} ({st['tone']})")
+
+
+def resolve_relative(raw, current):
+    s = str(raw).strip()
+    if s.startswith(("+", "-")):
+        base = current if current is not None else 50
+        return clamp(base + int(s))
+    return clamp(int(s))
+
+
+def cmd_brightness(cfg, raw_val):
+    if str(raw_val).startswith(("+", "-")):
+        st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+        val = resolve_relative(raw_val, st["brightness"])
+    else:
+        val = clamp(int(raw_val))
+
+    if is_macos():
+        ok = mac_cmd("set", "luminance", str(val)).returncode == 0
+    else:
+        ok = linux_set_vcp(cfg, "10", val, noverify=True)
+    if ok:
+        print(f"brightness={val}")
+    return ok
+
+
+def cmd_contrast(cfg, raw_val):
+    if str(raw_val).startswith(("+", "-")):
+        st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+        val = resolve_relative(raw_val, st["contrast"])
+    else:
+        val = clamp(int(raw_val))
+
+    if is_macos():
+        ok = mac_cmd("set", "contrast", str(val)).returncode == 0
+    else:
+        ok = linux_set_vcp(cfg, "12", val, noverify=True)
+    if ok:
+        print(f"contrast={val}")
+    return ok
+
+
+def cmd_sharpness(cfg, raw_val):
+    pct = clamp(int(raw_val), 0, 100)
+    raw = clamp(round(pct / 4.0), 0, 25)
+    if is_macos():
+        sys.stderr.write("Note: sharpness (0x87) is currently Linux ddcutil only.\n")
+        return False
+    ok = linux_set_vcp(cfg, "87", raw, noverify=True)
+    if ok:
+        print(f"sharpness={raw * 4}% (raw={raw})")
+    return ok
+
+
+def cmd_rgb(cfg, r, g, b):
+    r, g, b = clamp(int(r)), clamp(int(g)), clamp(int(b))
+    if is_macos():
+        ok = (
+            mac_cmd("set", "red", str(r)).returncode == 0
+            and mac_cmd("set", "green", str(g)).returncode == 0
+            and mac_cmd("set", "blue", str(b)).returncode == 0
+        )
+    else:
+        ok = (
+            linux_set_vcp(cfg, "16", r, noverify=True)
+            and linux_set_vcp(cfg, "18", g, noverify=True)
+            and linux_set_vcp(cfg, "1A", b, noverify=True)
+        )
+    if ok:
+        print(f"rgb={r},{g},{b}")
+    return ok
+
+
+def cmd_tone(cfg, tone_name):
+    key = tone_name.lower()
+    if key not in cfg["tones"]:
+        sys.stderr.write(f"Unknown tone '{tone_name}'. Available: {', '.join(cfg['tones'].keys())}\n")
+        return False
+    t = cfg["tones"][key]
+    ok = True
+    if not is_macos() and "color_preset" in t:
+        linux_set_vcp(cfg, "14", t["color_preset"], noverify=True)
+    if "rgb" in t and len(t["rgb"]) == 3:
+        ok = cmd_rgb(cfg, *t["rgb"]) and ok
+    print(f"tone={key}")
+    return ok
+
+
+def cmd_input(cfg, target):
+    t = target.lower()
+    if t == "toggle":
+        st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+        t = "hdmi" if st["input"] == "dp" else "dp"
+
+    if t in cfg["inputs"]:
+        hex_val = cfg["inputs"][t]
+    elif t.startswith("0x"):
+        hex_val = t
+    else:
+        sys.stderr.write(f"Unknown input '{target}'. Valid: {', '.join(cfg['inputs'].keys())}, toggle, or 0xNN\n")
+        return False
+
+    if is_macos():
+        dec_val = parse_hex_int(hex_val)
+        ok = mac_cmd("set", "input", str(dec_val)).returncode == 0
+    else:
+        ok = linux_set_vcp(cfg, "60", hex_val, noverify=True)
+
+    if ok:
+        print(f"input={t} ({hex_val})")
+    return ok
+
+
+def cmd_preset(cfg, name):
+    key = name.lower()
+    if key not in cfg["presets"]:
+        sys.stderr.write(f"Unknown preset '{name}'. Available: {', '.join(cfg['presets'].keys())}\n")
+        return False
+
+    p = cfg["presets"][key]
+    ok = True
+    if "brightness" in p:
+        ok = cmd_brightness(cfg, p["brightness"]) and ok
+    if "contrast" in p:
+        ok = cmd_contrast(cfg, p["contrast"]) and ok
+    if not is_macos() and "sharpness" in p:
+        cmd_sharpness(cfg, p["sharpness"])
+
+    if "tone" in p and p["tone"] in cfg["tones"]:
+        cmd_tone(cfg, p["tone"])
+    else:
+        if not is_macos() and "color_preset" in p:
+            linux_set_vcp(cfg, "14", p["color_preset"], noverify=True)
+        if "rgb" in p and len(p["rgb"]) == 3:
+            cmd_rgb(cfg, *p["rgb"])
+
+    if not is_macos() and p.get("rgb_off_linux"):
+        rgb_off = shutil.which("rgb-off") or str(Path.home() / ".local/bin/rgb-off")
+        if Path(rgb_off).exists():
+            subprocess.Popen([rgb_off], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    print(f"preset={key}")
+    return ok
+
+
+def cmd_power_off(cfg):
+    if is_macos():
+        return mac_cmd("set", "standby", "5").returncode == 0
+    return linux_set_vcp(cfg, "D6", "0x05", noverify=True)
+
+
+def cmd_vcp(cfg, code, value=None):
+    if is_macos():
+        sys.stderr.write("Raw VCP inspection is supported on Linux (ddcutil).\n")
+        return False
+    if value is None:
+        proc = ddc_cmd(cfg, "getvcp", code)
+        print(proc.stdout.strip() or proc.stderr.strip())
+        return proc.returncode == 0
+    ok = linux_set_vcp(cfg, code, value, noverify=True)
+    if ok:
+        print(f"vcp 0x{code}={value}")
+    return ok
+
+
+def snapshot_vcp(cfg):
+    proc = ddc_cmd(cfg, "getvcp", *SCAN_CODES)
+    snap = {}
+    for line in proc.stdout.splitlines():
+        m = re.match(r"VCP code (0x[0-9a-fA-F]+)\s*\(([^)]+)\):\s*(.+)", line.strip())
+        if m:
+            snap[m.group(1).lower()] = (m.group(2).strip(), m.group(3).strip())
+    return snap
+
+
+def cmd_diff(cfg):
+    if is_macos():
+        sys.stderr.write("monitor-ctl diff is supported on Linux (ddcutil).\n")
+        return False
+    print("==> Lendo estado inicial de todos os códigos VCP (incluindo proprietários Samsung)...")
+    before = snapshot_vcp(cfg)
+    print(f"    {len(before)} códigos capturados.")
+    print("")
+    input("Agora mude UMA opção no joystick físico do monitor (ex.: Eye Saver, Black Equalizer, Modo FPS) e aperte ENTER...")
+    print("==> Lendo estado atualizado...")
+    after = snapshot_vcp(cfg)
+    print("")
+    changed = 0
+    for code in sorted(set(before.keys()) | set(after.keys())):
+        b = before.get(code)
+        a = after.get(code)
+        if b != a:
+            changed += 1
+            name = (a or b)[0]
+            print(f"  MUDOU {code} ({name}):")
+            print(f"    antes : {b[1] if b else '(ausente)'}")
+            print(f"    depois: {a[1] if a else '(ausente)'}")
+    if changed == 0:
+        print("Nenhuma mudança detectada nos códigos monitorados.")
+    return True
+
+
+def usage():
+    print(
+        """monitor-ctl — Central de Controle do Monitor (Linux ddcutil + macOS m1ddc)
+
+Uso:
+  monitor-ctl status [--json]
+  monitor-ctl input <hdmi|dp|toggle|0xNN>
+  monitor-ctl brightness <0-100|+N|-N>
+  monitor-ctl contrast <0-100|+N|-N>
+  monitor-ctl sharpness <0-100>
+  monitor-ctl tone <quente|neutro|frio>
+  monitor-ctl rgb <R> <G> <B>
+  monitor-ctl preset <dia|noite|jogo|filme>
+  monitor-ctl vcp <HEX_CODE> [VALUE]
+  monitor-ctl diff                      # Mapeia códigos secretos do menu OSD
+  monitor-ctl off
+"""
+    )
+
+
+def main():
+    ensure_config()
+    cfg = load_config()
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        usage()
+        return
+
+    cmd = args[0].lower()
+    if cmd == "status":
+        cmd_status(cfg, as_json="--json" in args[1:])
+    elif cmd == "input" and len(args) >= 2:
+        sys.exit(0 if cmd_input(cfg, args[1]) else 1)
+    elif cmd in ("brightness", "b") and len(args) >= 2:
+        sys.exit(0 if cmd_brightness(cfg, args[1]) else 1)
+    elif cmd in ("contrast", "c") and len(args) >= 2:
+        sys.exit(0 if cmd_contrast(cfg, args[1]) else 1)
+    elif cmd in ("sharpness", "s") and len(args) >= 2:
+        sys.exit(0 if cmd_sharpness(cfg, args[1]) else 1)
+    elif cmd in ("tone", "t") and len(args) >= 2:
+        sys.exit(0 if cmd_tone(cfg, args[1]) else 1)
+    elif cmd == "rgb" and len(args) >= 4:
+        sys.exit(0 if cmd_rgb(cfg, args[1], args[2], args[3]) else 1)
+    elif cmd in ("preset", "p") and len(args) >= 2:
+        sys.exit(0 if cmd_preset(cfg, args[1]) else 1)
+    elif cmd == "vcp" and len(args) >= 2:
+        sys.exit(0 if cmd_vcp(cfg, args[1], args[2] if len(args) >= 3 else None) else 1)
+    elif cmd == "diff":
+        sys.exit(0 if cmd_diff(cfg) else 1)
+    elif cmd in ("off", "standby"):
+        sys.exit(0 if cmd_power_off(cfg) else 1)
+    else:
+        usage()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
