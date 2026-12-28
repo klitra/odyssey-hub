@@ -114,6 +114,30 @@ def test_detect_tone_name(ctl: ModuleType) -> None:
     assert ctl.detect_tone_name(cfg, [10, 20, 90]) == "custom"
     assert ctl.detect_tone_name(cfg, [50, 50]) == "custom"
     assert ctl.detect_tone_name(cfg, []) == "custom"
+    assert ctl.detect_tone_name(cfg, [50, None, 50]) == "custom"
+    assert ctl.detect_tone_name({"tones": {"quente": {"rgb": [50, 50]}}}, [50, 50, 50]) == "custom"
+
+
+def test_invalid_numeric_cli_inputs(
+    ctl: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ctl, "is_macos", lambda: False)
+    monkeypatch.setattr(
+        ctl, "linux_get_status", lambda _cfg: {"brightness": 50, "contrast": 50}
+    )
+    cfg = ctl.DEFAULT_CONFIG
+
+    assert ctl.cmd_brightness(cfg, "abc") is False
+    assert "Invalid numeric value" in capsys.readouterr().err
+
+    assert ctl.cmd_contrast(cfg, "+abc") is False
+    assert "Invalid numeric value" in capsys.readouterr().err
+
+    assert ctl.cmd_sharpness(cfg, "abc") is False
+    assert "Invalid numeric value" in capsys.readouterr().err
+
+    assert ctl.cmd_rgb(cfg, "50", "bad", "50") is False
+    assert "Invalid numeric value" in capsys.readouterr().err
 
 
 def test_config_ensure_save_and_load(
