@@ -391,11 +391,21 @@ def linux_set_vcp(cfg, code, value, noverify=False):
 
 
 def detect_tone_name(cfg, rgb):
-    if not rgb or len(rgb) != 3:
+    if not rgb or len(rgb) != 3 or any(v is None for v in rgb):
+        return "custom"
+    try:
+        rgb_vals = [int(v) for v in rgb]
+    except (TypeError, ValueError):
         return "custom"
     for tname, tdata in cfg.get("tones", {}).items():
         trgb = tdata.get("rgb")
-        if trgb and all(abs(int(rgb[i]) - int(trgb[i])) <= 2 for i in range(3)):
+        if not (isinstance(trgb, list) and len(trgb) == 3):
+            continue
+        try:
+            trgb_vals = [int(v) for v in trgb]
+        except (TypeError, ValueError):
+            continue
+        if all(abs(rgb_vals[i] - trgb_vals[i]) <= 2 for i in range(3)):
             return tname
     return "custom"
 
@@ -557,11 +567,15 @@ def resolve_relative(raw, current):
 
 
 def cmd_brightness(cfg, raw_val):
-    if str(raw_val).startswith(("+", "-")):
-        st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
-        val = resolve_relative(raw_val, st["brightness"])
-    else:
-        val = clamp(int(raw_val))
+    try:
+        if str(raw_val).startswith(("+", "-")):
+            st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+            val = resolve_relative(raw_val, st["brightness"])
+        else:
+            val = clamp(int(raw_val))
+    except (TypeError, ValueError):
+        sys.stderr.write(f"Invalid numeric value for brightness: {raw_val}\n")
+        return False
 
     if is_macos():
         ok = mac_cmd("set", "luminance", str(val)).returncode == 0
@@ -573,11 +587,15 @@ def cmd_brightness(cfg, raw_val):
 
 
 def cmd_contrast(cfg, raw_val):
-    if str(raw_val).startswith(("+", "-")):
-        st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
-        val = resolve_relative(raw_val, st["contrast"])
-    else:
-        val = clamp(int(raw_val))
+    try:
+        if str(raw_val).startswith(("+", "-")):
+            st = mac_get_status(cfg) if is_macos() else linux_get_status(cfg)
+            val = resolve_relative(raw_val, st["contrast"])
+        else:
+            val = clamp(int(raw_val))
+    except (TypeError, ValueError):
+        sys.stderr.write(f"Invalid numeric value for contrast: {raw_val}\n")
+        return False
 
     if is_macos():
         ok = mac_cmd("set", "contrast", str(val)).returncode == 0
@@ -589,7 +607,11 @@ def cmd_contrast(cfg, raw_val):
 
 
 def cmd_sharpness(cfg, raw_val):
-    pct = clamp(int(raw_val), 0, 100)
+    try:
+        pct = clamp(int(raw_val), 0, 100)
+    except (TypeError, ValueError):
+        sys.stderr.write(f"Invalid numeric value for sharpness: {raw_val}\n")
+        return False
     raw = clamp(round(pct / 4.0), 0, 25)
     if is_macos():
         sys.stderr.write("Note: sharpness (0x87) is currently Linux ddcutil only.\n")
@@ -601,7 +623,11 @@ def cmd_sharpness(cfg, raw_val):
 
 
 def cmd_rgb(cfg, r, g, b):
-    r, g, b = clamp(int(r)), clamp(int(g)), clamp(int(b))
+    try:
+        r, g, b = clamp(int(r)), clamp(int(g)), clamp(int(b))
+    except (TypeError, ValueError):
+        sys.stderr.write(f"Invalid numeric value for rgb: {r} {g} {b}\n")
+        return False
     if is_macos():
         ok = (
             mac_cmd("set", "red", str(r)).returncode == 0
