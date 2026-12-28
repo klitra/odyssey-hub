@@ -1,0 +1,33 @@
+name: Bug report
+description: Relatar um erro ou comportamento inesperado
+labels: ["bug"]
+body:
+  - type: textarea
+    id: descricao
+    attributes:
+      label: Descrição do problema
+      description: Explique de forma clara o que aconteceu.
+    validations:
+      required: true
+  - type: textarea
+    id: reproducao
+    attributes:
+      label: Passos para reproduzir
+      description: Liste os passos mínimos para reproduzir o erro.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: esperado
+    attributes:
+      label: Comportamento esperado
+    validations:
+      required: true
+  - type: textarea
+    id: ambiente
+    attributes:
+      label: Ambiente
+      description: SO, versão do Python e demais detalhes relevantes (sem dados sensíveis).
